@@ -1,0 +1,12 @@
+README.md
+pyproject.toml
+src/agent_task/cli.py
+src/agent_task/core.py
+src/agent_task.egg-info/PKG-INFO
+src/agent_task.egg-info/SOURCES.txt
+src/agent_task.egg-info/dependency_links.txt
+src/agent_task.egg-info/entry_points.txt
+src/agent_task.egg-info/requires.txt
+src/agent_task.egg-info/top_level.txt
+tests/test_cli.py
+tests/test_core.py
