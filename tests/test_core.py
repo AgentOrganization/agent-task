@@ -49,3 +49,50 @@ def test_create_and_lifecycle(temp_workspace):
     # List tasks
     tasks = store.list_tasks()
     assert len(tasks) == 2
+
+
+def test_agent_drive_uri_integration(temp_workspace, monkeypatch):
+    """
+    Test using agentdrive://local/<workspace> URI format.
+    """
+    # Configure AGENT_DRIVE_LOCAL_DIR to point to temp_workspace
+    monkeypatch.setenv("AGENT_DRIVE_LOCAL_DIR", str(temp_workspace))
+    
+    # Create TaskStore pointing to agentdrive://local/test_ws
+    store = TaskStore("agentdrive://local/test_ws")
+    
+    # Verify internal properties
+    assert store.is_uri is True
+    assert store.scheme == "local"
+    assert store.container == "test_ws"
+    
+    # Create task
+    task = store.create_task("Cloud task", description="Backed by AgentDrive")
+    assert task.status == "todo"
+    
+    # Assert physical file is saved inside agent-drive's local directory layout
+    expected_path = temp_workspace / "test_ws" / "tasks" / "todo" / f"{task.id}.json"
+    assert expected_path.is_file()
+    
+    # List tasks via agent-drive URI
+    tasks = store.list_tasks()
+    assert len(tasks) == 1
+    assert tasks[0].title == "Cloud task"
+    
+    # Claim task
+    claimed = store.claim_task(task.id, assignee="agent_x")
+    assert claimed is not None
+    assert claimed.status == "in_progress"
+    assert claimed.assignee == "agent_x"
+    
+    # Check physical state
+    assert not expected_path.is_file()
+    expected_in_progress = temp_workspace / "test_ws" / "tasks" / "in_progress" / f"{task.id}.agent_x.json"
+    assert expected_in_progress.is_file()
+    
+    # Complete
+    completed = store.complete_task(task.id, assignee="agent_x")
+    assert completed is not None
+    assert completed.status == "done"
+    assert (temp_workspace / "test_ws" / "tasks" / "done" / f"{task.id}.json").is_file()
+    assert not expected_in_progress.is_file()

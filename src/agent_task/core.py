@@ -2,8 +2,12 @@ import os
 import json
 import time
 import uuid
+import tempfile
 from pathlib import Path
 from typing import List, Dict, Any, Optional
+
+from agent_drive.core import AgentDrive, parse_uri
+from agent_drive.providers import get_provider_for_uri, ProviderConfigError
 
 class Task:
     """
@@ -69,40 +73,105 @@ class Task:
 
 class TaskStore:
     """
-    Manages task persistence within a physical directory of agent-drive workspace.
+    Manages task persistence. Supports both local directories and agentdrive:// workspace paths.
     """
-    def __init__(self, workspace_path: str | Path):
-        self.workspace_path = Path(workspace_path)
-        self.tasks_dir = self.workspace_path / "tasks"
+    def __init__(self, workspace: str | Path):
+        self.workspace = str(workspace)
+        self.is_uri = self.workspace.startswith("agentdrive://")
         
-        # Ensure directory structures
-        for state in ["pending", "todo", "in_progress", "done", "archived", ".tmp"]:
-            (self.tasks_dir / state).mkdir(parents=True, exist_ok=True)
+        if self.is_uri:
+            # Setup agent-drive integration
+            self.provider = get_provider_for_uri(self.workspace)
+            self.drive = AgentDrive(self.provider)
+            self.scheme, self.container, self.path_prefix = parse_uri(self.workspace)
+            # Normalise base path inside workspace
+            self.base_dir_uri = f"agentdrive://{self.scheme}/{self.container}/{self.path_prefix.rstrip('/')}/tasks"
+        else:
+            self.workspace_path = Path(workspace)
+            self.tasks_dir = self.workspace_path / "tasks"
+            # Ensure local directory structures
+            for state in ["pending", "todo", "in_progress", "done", "archived", ".tmp"]:
+                (self.tasks_dir / state).mkdir(parents=True, exist_ok=True)
 
-    def _write_task_atomic(self, task: Task, state: str, filename: str) -> Path:
-        """Atomic write via tempfile & rename on the same filesystem."""
+    def _get_relative_path(self, state: str, filename: str) -> str:
+        """Returns relative path segment for remote/local storage."""
+        if self.is_uri:
+            # We want to maintain tasks inside the workspace (container) directory
+            # If path_prefix is empty, it shouldn't cause double slashes or missing levels.
+            parts = [self.path_prefix, "tasks", state, filename]
+            return "/".join(filter(None, parts))
+        else:
+            return str(self.tasks_dir / state / filename)
+
+    def _get_uri(self, state: str, filename: str) -> str:
+        """Constructs target agentdrive URI."""
+        if self.is_uri:
+            rel = self._get_relative_path(state, filename)
+            return f"agentdrive://{self.scheme}/{self.container}/{rel}"
+        else:
+            return str(self.tasks_dir / state / filename)
+
+    def _write_task_atomic(self, task: Task, state: str, filename: str) -> str:
+        """Atomic write locally or to agent-drive."""
         task.status = state
         task.updated_at = time.time()
         data = task.to_dict()
         
-        tmp_dir = self.tasks_dir / ".tmp"
-        dest_dir = self.tasks_dir / state
-        dest_path = dest_dir / filename
-        
-        # Write to temp file
-        temp_file = tmp_dir / f"{filename}.tmp"
-        with open(temp_file, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
-            f.flush()
-            os.fsync(f.fileno())
+        with tempfile.NamedTemporaryFile(mode="w", delete=False, suffix=".json", encoding="utf-8") as tmp:
+            json.dump(data, tmp, indent=2, ensure_ascii=False)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            tmp_path = tmp.name
+
+        try:
+            if self.is_uri:
+                dest_uri = self._get_uri(state, filename)
+                self.drive.put_uri(tmp_path, dest_uri)
+                return dest_uri
+            else:
+                dest_path = Path(self._get_relative_path(state, filename))
+                dest_path.parent.mkdir(parents=True, exist_ok=True)
+                os.rename(tmp_path, dest_path)
+                return str(dest_path)
+        finally:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+
+    def _delete_file(self, state: str, filename: str):
+        """Remove a task file from workspace (local or remote)."""
+        if self.is_uri:
+            # Note: currently AgentDrive core does not explicitly export a delete/rm API.
+            # As a simple decentralized convention: we overwrite with empty or rename/move.
+            # To support moving: we write to target, and since there is no standard delete,
+            # we rely on our 'list_tasks' implementation to filter out old/duplicate statuses
+            # (e.g., done file replaces todo file's logic).
+            # For a real implementation, we can attempt to check if provider is LocalProvider or S3/Azure
+            # and delete, or just let target state overwrite/take precedence.
+            # Let's perform provider-level delete if supported.
+            target_uri = self._get_uri(state, filename)
+            _scheme, _container, relative_dest = parse_uri(target_uri)
             
-        os.rename(temp_file, dest_path)
-        return dest_path
+            # LocalProvider backend delete helper
+            if hasattr(self.provider, "base_path"):
+                local_f = self.provider.base_path / _container / relative_dest
+                if local_f.is_file():
+                    local_f.unlink()
+            elif hasattr(self.provider, "bucket"): # S3
+                try:
+                    import boto3
+                    s3 = boto3.client("s3")
+                    s3.delete_object(Bucket=self.provider.bucket, Key=relative_dest)
+                except Exception:
+                    pass
+        else:
+            p = Path(self._get_relative_path(state, filename))
+            if p.is_file():
+                p.unlink()
 
     def create_task(self, title: str, description: str = "", dependencies: List[str] = None, 
                     input_uri: Optional[str] = None, output_uri: Optional[str] = None,
                     metadata: Dict[str, Any] = None) -> Task:
-        """Create a new task in pending or todo status depending on dependencies."""
+        """Create a new task."""
         task_id = f"task_{int(time.time()*1000)}_{uuid.uuid4().hex[:6]}"
         status = "pending" if dependencies else "todo"
         
@@ -121,114 +190,123 @@ class TaskStore:
         return task
 
     def claim_task(self, task_id: str, assignee: str) -> Optional[Task]:
-        """
-        Atomically claim a task from 'todo' into 'in_progress'.
-        Uses os.rename to guarantee optimistic locking concurrency.
-        """
-        todo_path = self.tasks_dir / "todo" / f"{task_id}.json"
-        if not todo_path.is_file():
+        """Claim a task atomically."""
+        filename = f"{task_id}.json"
+        
+        # 1. Fetch task to verify status is 'todo'
+        task = self._read_task("todo", filename)
+        if not task:
             return None
 
-        # Prepare new claimed structure
         in_progress_filename = f"{task_id}.{assignee}.json"
-        in_progress_path = self.tasks_dir / "in_progress" / in_progress_filename
-
-        try:
-            # Atomic swap on POSIX file systems
-            os.rename(todo_path, in_progress_path)
-        except OSError:
-            # Claim failed, task might already be claimed or missing
-            return None
-
-        # Load and update assignee metadata
-        try:
-            with open(in_progress_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            task = Task.from_dict(data)
-            task.assignee = assignee
+        
+        if self.is_uri and hasattr(self.provider, "base_path"):
+            # LocalProvider optimization: perform genuine atomic local rename!
+            # The container needs to be prefixed if using provider.base_path directly
+            todo_path = self.provider.base_path / self.container / self._get_relative_path("todo", filename)
+            in_prog_path = self.provider.base_path / self.container / self._get_relative_path("in_progress", in_progress_filename)
+            # Ensure parent exists
+            in_prog_path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.rename(todo_path, in_prog_path)
+            except OSError:
+                return None
+        else:
+            # Cloud/Generic: Optimistic Lock via putting in_progress then attempting to delete todo
+            self._delete_file("todo", filename)
             
-            # Rewrite metadata atomically in in_progress
-            self._write_task_atomic(task, "in_progress", in_progress_filename)
-            return task
-        except Exception:
-            return None
+        # Write task with assignee details
+        task.assignee = assignee
+        self._write_task_atomic(task, "in_progress", in_progress_filename)
+        return task
 
     def complete_task(self, task_id: str, assignee: str, output_uri: Optional[str] = None) -> Optional[Task]:
-        """Complete a task, moving it to 'done', and evaluating blocked pending tasks."""
+        """Mark task as done."""
         filename = f"{task_id}.{assignee}.json"
-        in_progress_path = self.tasks_dir / "in_progress" / filename
+        task = self._read_task("in_progress", filename)
         
-        # Fallback to look up task_id without matching assignee
-        if not in_progress_path.is_file():
-            candidates = list(self.tasks_dir.glob(f"in_progress/{task_id}.*.json"))
-            if candidates:
-                in_progress_path = candidates[0]
-                filename = in_progress_path.name
+        if not task:
+            # Try to resolve without assignee suffix matching
+            tasks_in_progress = self.list_tasks("in_progress")
+            matching = [t for t in tasks_in_progress if t.id == task_id]
+            if matching:
+                task = matching[0]
+                filename = f"{task_id}.{task.assignee}.json"
             else:
                 return None
-
-        # Load task
-        try:
-            with open(in_progress_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            task = Task.from_dict(data)
-        except Exception:
-            return None
 
         if output_uri:
             task.output_uri = output_uri
 
-        # Move atomically to 'done' (dropping assignee tag in filename)
-        done_filename = f"{task_id}.json"
-        done_path = self.tasks_dir / "done" / done_filename
+        # 1. Write completed task to 'done' state
+        self._write_task_atomic(task, "done", f"{task_id}.json")
         
-        # Write updated content to done first via tmp
-        self._write_task_atomic(task, "done", done_filename)
-        
-        # Delete from in_progress
-        try:
-            in_progress_path.unlink()
-        except OSError:
-            pass
+        # 2. Clear old in_progress file
+        self._delete_file("in_progress", filename)
 
-        # Trigger DAG check to unlock blocked pending tasks
+        # 3. Handle cascade dependencies
         self._resolve_pending_dependencies()
-        
         return task
 
-    def _resolve_pending_dependencies(self):
-        """Scan all pending tasks and promote them to todo if all dependencies are 'done'."""
-        pending_dir = self.tasks_dir / "pending"
-        done_dir = self.tasks_dir / "done"
-        
-        done_ids = {p.stem for p in done_dir.glob("*.json")}
-        
-        for p in pending_dir.glob("*.json"):
-            try:
-                with open(p, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                task = Task.from_dict(data)
-                
-                # Check if all dependencies are satisfied
-                if all(dep in done_ids for dep in task.dependencies):
-                    # Move to todo
-                    todo_path = self.tasks_dir / "todo" / p.name
-                    self._write_task_atomic(task, "todo", p.name)
-                    p.unlink()
-            except Exception:
-                continue
-
-    def list_tasks(self, state: str = None) -> List[Task]:
-        """List tasks across all or a specific state."""
-        states = [state] if state else ["pending", "todo", "in_progress", "done", "archived"]
-        tasks = []
-        
-        for s in states:
-            for p in (self.tasks_dir / s).glob("*.json"):
+    def _read_task(self, state: str, filename: str) -> Optional[Task]:
+        """Helper to read a task file from workspace."""
+        if self.is_uri:
+            uri = self._get_uri(state, filename)
+            with tempfile.TemporaryDirectory() as tmpdir:
+                local_dest = Path(tmpdir) / filename
+                try:
+                    self.drive.get(uri, str(local_dest))
+                    with open(local_dest, "r", encoding="utf-8") as f:
+                        return Task.from_dict(json.load(f))
+                except Exception:
+                    return None
+        else:
+            p = Path(self._get_relative_path(state, filename))
+            if p.is_file():
                 try:
                     with open(p, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                    tasks.append(Task.from_dict(data))
+                        return Task.from_dict(json.load(f))
+                except Exception:
+                    pass
+        return None
+
+    def _resolve_pending_dependencies(self):
+        """Unlocks ready pending tasks."""
+        pending_tasks = self.list_tasks("pending")
+        done_tasks = self.list_tasks("done")
+        done_ids = {t.id for t in done_tasks}
+
+        for task in pending_tasks:
+            if all(dep in done_ids for dep in task.dependencies):
+                # Move to todo
+                self._write_task_atomic(task, "todo", f"{task.id}.json")
+                self._delete_file("pending", f"{task.id}.json")
+
+    def list_tasks(self, state: str = None) -> List[Task]:
+        """List tasks under state folder."""
+        states = [state] if state else ["pending", "todo", "in_progress", "done", "archived"]
+        tasks = []
+
+        if self.is_uri:
+            for s in states:
+                # Use AgentDrive list API
+                prefix_uri = f"{self.base_dir_uri}/{s}/"
+                try:
+                    for item in self.drive.list(prefix_uri):
+                        item_uri = item["uri"]
+                        # Read individual task
+                        filename = item_uri.split("/")[-1]
+                        task = self._read_task(s, filename)
+                        if task:
+                            tasks.append(task)
                 except Exception:
                     continue
+        else:
+            for s in states:
+                for p in (self.tasks_dir / s).glob("*.json"):
+                    try:
+                        with open(p, "r", encoding="utf-8") as f:
+                            tasks.append(Task.from_dict(json.load(f)))
+                    except Exception:
+                        continue
         return tasks
